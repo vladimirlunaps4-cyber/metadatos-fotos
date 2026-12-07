@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1e88e5">
+<title>Metadatos de fotos</title>
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+body{font-family:sans-serif;margin:0;padding:16px;background:#f5f5f5;color:#222}
+h1{font-size:20px}
+input[type=file]{width:100%;padding:12px;margin:12px 0;font-size:16px;box-sizing:border-box}
+button.principal{padding:12px;font-size:15px;border:0;border-radius:8px;background:#1e88e5;color:#fff;width:100%;margin-bottom:12px}
+.foto{background:#fff;border-radius:10px;padding:12px;margin-bottom:16px;box-shadow:0 1px 3px #0002}
+.foto img{width:100%;border-radius:8px;margin-bottom:8px}
+details{margin-top:10px}
+summary{cursor:pointer;color:#1e88e5;font-weight:bold;padding:4px 0}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td{padding:4px;border-bottom:1px solid #eee;vertical-align:top;word-break:break-word}
+td:first-child{font-weight:bold;width:42%;color:#444}
+.mapa{height:220px;border-radius:8px;margin:8px 0}
+.aviso{font-size:13px;color:#777}
+.enlaces a{display:inline-block;margin-right:12px;color:#1e88e5}
+</style>
+</head>
+<body>
+<h1>📷 Metadatos de fotos</h1>
+<input type="file" id="entrada" accept="image/*" multiple>
+<button class="principal" id="csv" style="display:none">⬇️ Descargar todo en CSV</button>
+<div id="resultados"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const salida = document.getElementById('resultados');
+const btnCsv = document.getElementById('csv');
+let datosTodos = [];
+
+const OPCIONES = {
+  tiff: true, exif: true, gps: true, ifd1: true, interop: true,
+  xmp: true, iptc: true, icc: true, jfif: true, ihdr: true,
+  userComment: true, makerNote: false, mergeOutput: true
+};
+
+const GRUPOS = [
+  ['📍 Ubicación y fecha', ['latitude','longitude','GPSAltitude','GPSLatitudeRef','GPSLongitudeRef','GPSTimeStamp','GPSDateStamp','GPSSpeed','GPSSpeedRef','GPSImgDirection','GPSImgDirectionRef','DateTimeOriginal','CreateDate','ModifyDate','OffsetTime','OffsetTimeOriginal','OffsetTimeDigitized','SubSecTimeOriginal','SubSecTimeDigitized','SubSecTime']],
+  ['📷 Cámara', ['Make','Model','LensMake','LensModel','LensSerialNumber','SerialNumber','BodySerialNumber','CameraOwnerName','Software','HostComputer']],
+  ['⚙️ Ajustes de toma', ['FNumber','ExposureTime','ShutterSpeedValue','ISO','ApertureValue','MaxApertureValue','FocalLength','FocalLengthIn35mmFormat','Flash','WhiteBalance','ExposureMode','ExposureProgram','ExposureCompensation','MeteringMode','BrightnessValue','DigitalZoomRatio','SceneCaptureType','SceneType','SubjectDistance','SubjectDistanceRange']],
+  ['🖼️ Imagen', ['ImageWidth','ImageHeight','ExifImageWidth','ExifImageHeight','Orientation','XResolution','YResolution','ResolutionUnit','ColorSpace','BitsPerSample','Compression','YCbCrPositioning','ProfileDescription','ICCProfileName','ThumbnailWidth','ThumbnailHeight']],
+  ['✍️ Autor y descripción', ['Artist','Creator','Copyright','Rights','ImageDescription','Description','Title','Headline','Caption','Subject','Keywords','Credit','Byline','City','Country','Rating','UserComment']],
+  ['🛠️ Edición', ['CreatorTool','XMPToolkit','HistoryAction','HistorySoftwareAgent','HistoryWhen','HistoryChanged','DocumentID','InstanceID','DerivedFrom']]
+];
+const ORDEN = ['📄 Archivo', ...GRUPOS.map(g => g[0]), '👤 Rostros y personas', '🧩 Otros datos'];
+
+function fmt(v) {
+  if (v === null || v === undefined) return null;
+  if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) return null; // miniaturas y datos binarios
+  if (v instanceof Date) return isNaN(v) ? null : v.toLocaleString('es-AR');
+  if (Array.isArray(v)) {
+    const partes = v.map(fmt).filter(x => x !== null);
+    return partes.length ? partes.join(', ') : null;
+  }
+  if (typeof v === 'object') {
+    try { return JSON.stringify(v).slice(0, 500); } catch (e) { return null; }
+  }
+  const s = String(v);
+  return s.length > 300 ? s.slice(0, 300) + '…' : s;
+}
+
+function grupoDe(clave) {
+  for (const [nombre, claves] of GRUPOS) if (claves.includes(clave)) return nombre;
+  if (/region|face|person/i.test(clave)) return '👤 Rostros y personas';
+  return '🧩 Otros datos';
+}
+
+function ordenarDatos(archivo, datos) {
+  const grupos = new Map();
+  grupos.set('📄 Archivo', [
+    ['Nombre', archivo.name],
+    ['Tamaño', (archivo.size / 1024 / 1024).toFixed(2) + ' MB'],
+    ['Tipo', archivo.type || 'desconocido'],
+    ['Última modificación del archivo', new Date(archivo.lastModified).toLocaleString('es-AR')]
+  ]);
+  for (const clave of Object.keys(datos)) {
+    const v = fmt(datos[clave]);
+    if (v === null) continue;
+    const g = grupoDe(clave);
+    if (!grupos.has(g)) grupos.set(g, []);
+    grupos.get(g).push([clave, v]);
+  }
+  return ORDEN.filter(n => grupos.has(n)).map(n => [n, grupos.get(n)]);
+}
+
+document.getElementById('entrada').addEventListener('change', async (e) => {
+  salida.innerHTML = '';
+  datosTodos = [];
+  btnCsv.style.display = 'none';
+
+  for (const archivo of e.target.files) {
+    const tarjeta = document.createElement('div');
+    tarjeta.className = 'foto';
+
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(archivo);
+    tarjeta.appendChild(img);
+
+    const titulo = document.createElement('div');
+    titulo.textContent = archivo.name;
+    titulo.style.fontWeight = 'bold';
+    tarjeta.appendChild(titulo);
+    salida.appendChild(tarjeta);
+
+    let datos = {};
+    try {
+      datos = (await exifr.parse(archivo, OPCIONES)) || {};
+    } catch (err) {
+      const p = document.createElement('p');
+      p.textContent = 'No se pudieron leer los metadatos de esta foto.';
+      tarjeta.appendChild(p);
+    }
+
+    const grupos = ordenarDatos(archivo, datos);
+    datosTodos.push({ archivo: archivo.name, grupos });
+
+    const tieneGPS = datos.latitude != null && datos.longitude != null;
+    if (tieneGPS) {
+      const lat = Number(datos.latitude), lon = Number(datos.longitude);
+      const enlaces = document.createElement('div');
+      enlaces.className = 'enlaces';
+      enlaces.innerHTML = `<a href="https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=17/${lat}/${lon}" target="_blank">Abrir en OpenStreetMap</a><a href="https://www.google.com/maps?q=${lat},${lon}" target="_blank">Abrir en Google Maps</a>`;
+      tarjeta.appendChild(enlaces);
+
+      const mapaDiv = document.createElement('div');
+      mapaDiv.className = 'mapa';
+      tarjeta.appendChild(mapaDiv);
+      const mapa = L.map(mapaDiv).setView([lat, lon], 16);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '© OpenStreetMap'
+      }).addTo(mapa);
+      L.marker([lat, lon]).addTo(mapa);
+    } else {
+      const aviso = document.createElement('p');
+      aviso.className = 'aviso';
+      aviso.textContent = 'Esta foto no tiene ubicación GPS guardada.';
+      tarjeta.appendChild(aviso);
+    }
+
+    for (const [nombre, filas] of grupos) {
+      const det = document.createElement('details');
+      det.open = true;
+      const sum = document.createElement('summary');
+      sum.textContent = `${nombre} (${filas.length})`;
+      const tabla = document.createElement('table');
+      for (const [k, v] of filas) {
+        const tr = tabla.insertRow();
+        tr.insertCell().textContent = k;
+        tr.insertCell().textContent = v;
+      }
+      det.append(sum, tabla);
+      tarjeta.appendChild(det);
+    }
+  }
+
+  if (datosTodos.length) btnCsv.style.display = 'block';
+});
+
+btnCsv.addEventListener('click', () => {
+  const filas = [['Archivo', 'Grupo', 'Dato', 'Valor']];
+  for (const f of datosTodos) {
+    for (const [g, items] of f.grupos) {
+      for (const [k, v] of items) filas.push([f.archivo, g, k, v]);
+    }
+  }
+  const csv = '\uFEFF' + filas
+    .map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(';'))
+    .join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = 'metadatos-fotos.csv';
+  a.click();
+});
+</script>
+
+<script>
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
